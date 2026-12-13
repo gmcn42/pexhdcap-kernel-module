@@ -3,8 +3,9 @@
 An attempt at a V4L2 driver for the StarTech PEXHDCAP PCIe capture card
 (also sold as Micomsoft SC-500N1), with the goal of getting it upstream.
 
-**Status: nothing works yet.** This repository only has the build
-scaffolding so far.
+**Status: HDMI capture works** (progressive modes up to 1920x1080, YUYV,
+tested with 1280x720p60, v4l2-compliance clean). DVI, VGA, component,
+audio and source change events are not done yet.
 
 ## Hardware
 
@@ -16,14 +17,20 @@ scaffolding so far.
 Inputs: HDMI, DVI-I (digital and analog RGB), component and stereo audio
 through a mini-DIN breakout. The receiver's EDID tops out at 1080p30.
 
+## Drivers
+
+- `drivers/media/pci/saa7160/`: video-only bridge driver for the SAA7160
+  on this card (clocks, I2C, GPIO, VI0 capture with zero-copy DMA).
+- `drivers/media/i2c/mst3367.c`: the MST3367 subdevice driver accepted
+  into media.git in November 2026, copied here until it reaches
+  distribution kernels, plus small changes for this board as separate
+  commits.
+
 ## Plan
 
-1. Find out how this board wires the MST3367 to the SAA7160 (video port,
-   GPIOs, I2C addresses), from the Windows driver and by trying registers
-   on the card. Tracing the Windows driver in a VM is the fallback.
-2. A small, video-only SAA7160 bridge driver.
-3. VGA (analog RGB) input for the upstream `mst3367` subdevice driver,
-   which so far does HDMI and component only.
+1. VGA (analog RGB) and DVI-D inputs, in `mst3367` and the bridge.
+2. Source change events, audio.
+3. Upstream submission of the `mst3367` changes and the bridge driver.
 
 ## Layout and build
 
@@ -35,7 +42,19 @@ stands in for Kconfig. Build against the running kernel or another tree:
     make KDIR=/path/to/linux
 
 The kernel headers must be installed (`linux-headers-$(uname -r)` on
-Debian/Ubuntu). DKMS support will follow once there is a module to build.
+Debian/Ubuntu). DKMS support will follow.
+
+Load the modules from the build tree (as root; the V4L2 core modules come
+from the distribution kernel):
+
+    modprobe -a videodev v4l2-dv-timings videobuf2-v4l2 videobuf2-dma-sg
+    insmod drivers/media/i2c/mst3367.ko
+    insmod drivers/media/pci/saa7160/saa7160.ko
+
+Then, for example:
+
+    v4l2-ctl -d /dev/videoN --set-dv-bt-timings query
+    v4l2-ctl -d /dev/videoN --stream-mmap --stream-count=60 --stream-to=out.yuyv
 
 ## Related work
 
