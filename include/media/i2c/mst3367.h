@@ -24,4 +24,12 @@ enum mst3367_pads {
  */
 #define MST3367_HOTPLUG		1
 
+/**
+ * struct mst3367_platform_data - MST3367 board configuration
+ * @hdmi_port_b: the HDMI input is wired to TMDS port B instead of port A
+ */
+struct mst3367_platform_data {
+	bool hdmi_port_b;
+};
+
 #endif

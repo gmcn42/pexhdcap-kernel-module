@@ -27,6 +27,7 @@ struct mst3367 {
 	struct i2c_client *client;
 
 	u32 input;
+	u8 hdmi_source;
 	int current_bank;
 	bool bt601;
 	struct v4l2_dv_timings timings;
@@ -277,9 +278,9 @@ static void mst3367_config(struct mst3367 *mst)
 	mst3367_write(mst, 0x07, 0xf4);
 	mst3367_write(mst, 0x07, 0x04);
 
-	/* RxSwitchSource: 0x81 = HDMI TMDS.A */
+	/* RxSwitchSource: 0x81 = HDMI TMDS.A, 0x89 = TMDS.B */
 	mst_bank(mst, 0x00);
-	mst3367_write(mst, 0x51, 0x81);
+	mst3367_write(mst, 0x51, mst->hdmi_source);
 
 	hotplug = true;
 	v4l2_subdev_notify(&mst->sd, MST3367_HOTPLUG, &hotplug);
@@ -1137,6 +1138,7 @@ static const struct v4l2_subdev_ops mst3367_ops = {
 
 static int mst3367_probe(struct i2c_client *client)
 {
+	struct mst3367_platform_data *pdata = dev_get_platdata(&client->dev);
 	struct device *dev = &client->dev;
 	struct mst3367 *mst;
 	int ret;
@@ -1152,6 +1154,7 @@ static int mst3367_probe(struct i2c_client *client)
 	mst->dev = dev;
 	mst->client = client;
 	mst->input = MST3367_INPUT_NONE;
+	mst->hdmi_source = pdata && pdata->hdmi_port_b ? 0x89 : 0x81;
 	mst->current_bank = -1;
 
 	ret = devm_mutex_init(dev, &mst->avi_lock);
