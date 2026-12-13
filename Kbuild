@@ -15,5 +15,4 @@ export CONFIG_VIDEO_SAA7160 ?= m
 subdir-ccflags-y += -I$(src)/include
 
 obj-y += drivers/media/i2c/
-# Each further directory is enabled by the commit that adds its code:
-# obj-y += drivers/media/pci/saa7160/
+obj-y += drivers/media/pci/saa7160/
