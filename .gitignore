@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# kbuild output
+*.o
+*.a
+*.ko
+*.mod
+*.mod.c
+*.dwo
+*.symvers
+.*.cmd
+.*.d
+.tmp_versions/
+.cache.mk
+modules.order
+Module.symvers
+
+# clangd / editors
+compile_commands.json
+.cache/
+*~
+*.swp
+
+# patches being prepared for mailing
+*.patch
+/outgoing/
+
+# vendor material: never commit Windows driver files, datasheets or
+# downloads, whatever their name
+*.sys
+*.SYS
+*.inf
+*.INF
+*.cat
+*.zip
+*.pdf
