@@ -30,6 +30,7 @@ struct mst3367 {
 	u8 hdmi_source;
 	int current_bank;
 	bool bt601;
+	enum v4l2_quantization quantization;
 	struct v4l2_dv_timings timings;
 
 	/* protects avi_buf and avi_valid */
@@ -486,6 +487,9 @@ static void mst3367_write_csc(struct mst3367 *mst)
 	}
 
 	mst->bt601 = bt601;
+	/* the output keeps the range of the input */
+	mst->quantization = comp || limited ? V4L2_QUANTIZATION_LIM_RANGE :
+						 V4L2_QUANTIZATION_FULL_RANGE;
 
 	mst_bank(mst, 0x00);
 
@@ -1114,6 +1118,9 @@ static int mst3367_get_fmt(struct v4l2_subdev *sd,
 		V4L2_FIELD_ALTERNATE : V4L2_FIELD_NONE;
 	fmt->format.colorspace = mst->bt601 ?
 		V4L2_COLORSPACE_SMPTE170M : V4L2_COLORSPACE_REC709;
+	fmt->format.ycbcr_enc = mst->bt601 ?
+		V4L2_YCBCR_ENC_601 : V4L2_YCBCR_ENC_709;
+	fmt->format.quantization = mst->quantization;
 	return 0;
 }
 
