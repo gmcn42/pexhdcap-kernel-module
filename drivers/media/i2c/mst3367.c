@@ -82,7 +82,7 @@ static const struct v4l2_dv_timings_cap mst3367_hdmi_timings_cap = {
 	.bt = {
 		.min_width = 640,
 		.max_width = 1920,
-		.min_height = 480,
+		.min_height = 400,
 		.max_height = 1080,
 		.min_pixelclock = 25175000, /* 640x480p60 */
 		.max_pixelclock = 148500000, /* 1080p60 */
@@ -546,15 +546,42 @@ static int mst3367_read_vfreq(struct mst3367 *mst)
 	return period ? 1250000 / period : 0;
 }
 
+/*
+ * The 70 Hz modes of the IBM VGA, which are in no VESA or CEA table but are
+ * what PCs send in DOS: 640x400 for graphics (mode 13h is line doubled to
+ * it) and 720x400 for text. 640x350 (EGA modes) has the same totals and
+ * differs only in sync polarity, which is not read back, so it is left out.
+ */
+static const struct v4l2_dv_timings mst3367_vga_timings[] = {
+	{
+		.type = V4L2_DV_BT_656_1120,
+		V4L2_INIT_BT_TIMINGS(640, 400, 0, V4L2_DV_VSYNC_POS_POL,
+				     25175000, 16, 96, 48, 12, 2, 35,
+				     0, 0, 0, 0, 0)
+	},
+	{
+		.type = V4L2_DV_BT_656_1120,
+		V4L2_INIT_BT_TIMINGS(720, 400, 0, V4L2_DV_VSYNC_POS_POL,
+				     28322000, 18, 108, 54, 12, 2, 35,
+				     0, 0, 0, 0, 0)
+	},
+	{ }
+};
+
 static const struct v4l2_dv_timings *match_hdmi_timing(int hactive, int vtotal,
 						       int vfreq)
 {
 	const struct v4l2_dv_timings *best = NULL;
 	int best_err = INT_MAX;
-	int k;
+	int k, n_presets;
 
-	for (k = 0; v4l2_dv_timings_presets[k].bt.width; k++) {
-		const struct v4l2_dv_timings *t = &v4l2_dv_timings_presets[k];
+	for (n_presets = 0; v4l2_dv_timings_presets[n_presets].bt.width; )
+		n_presets++;
+
+	for (k = 0; k < n_presets + ARRAY_SIZE(mst3367_vga_timings) - 1; k++) {
+		const struct v4l2_dv_timings *t = k < n_presets ?
+			&v4l2_dv_timings_presets[k] :
+			&mst3367_vga_timings[k - n_presets];
 		const struct v4l2_bt_timings *bt = &t->bt;
 		u32 frame_width = V4L2_DV_BT_FRAME_WIDTH(bt);
 		u32 frame_height = V4L2_DV_BT_FRAME_HEIGHT(bt);
