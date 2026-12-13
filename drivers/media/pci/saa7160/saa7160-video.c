@@ -283,9 +283,18 @@ static void saa7160_vip_stop(struct saa7160_dev *dev)
 		dev_err(&dev->pdev->dev, "VI0 clock does not return\n");
 }
 
+/*
+ * The receiver converts to YCbCr with BT.601 or BT.709 and keeps the range
+ * of its input (full-range RGB from a PC stays full range), so take the
+ * colorimetry from it.
+ */
 static void saa7160_update_format(struct saa7160_dev *dev)
 {
 	const struct v4l2_bt_timings *bt = &dev->timings.bt;
+	struct v4l2_subdev_format sfmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.pad = MST3367_PAD_SOURCE,
+	};
 	struct v4l2_pix_format *f = &dev->fmt;
 
 	f->width = bt->width;
@@ -294,11 +303,17 @@ static void saa7160_update_format(struct saa7160_dev *dev)
 	f->field = V4L2_FIELD_NONE;
 	f->bytesperline = bt->width * 2;
 	f->sizeimage = f->bytesperline * f->height;
-	f->colorspace = bt->height >= 720 ? V4L2_COLORSPACE_REC709 :
-					    V4L2_COLORSPACE_SMPTE170M;
+	f->colorspace = V4L2_COLORSPACE_REC709;
 	f->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 	f->quantization = V4L2_QUANTIZATION_LIM_RANGE;
 	f->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+
+	if (v4l2_subdev_call(dev->receiver, pad, get_fmt, NULL, &sfmt))
+		return;
+	f->colorspace = sfmt.format.colorspace;
+	f->ycbcr_enc = sfmt.format.ycbcr_enc;
+	if (sfmt.format.quantization != V4L2_QUANTIZATION_DEFAULT)
+		f->quantization = sfmt.format.quantization;
 }
 
 /* vb2 */
@@ -623,12 +638,12 @@ int saa7160_video_register(struct saa7160_dev *dev)
 	}
 
 	dev->timings = saa7160_default_timings;
-	saa7160_update_format(dev);
 	/* sets the receiver's colour conversion for these timings */
 	ret = v4l2_subdev_call(dev->receiver, pad, s_dv_timings,
 			       MST3367_PAD_HDMI, &dev->timings);
 	if (ret)
 		dev_warn(d, "receiver rejects the default timings: %d\n", ret);
+	saa7160_update_format(dev);
 
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	q->io_modes = VB2_MMAP | VB2_DMABUF | VB2_READ;
