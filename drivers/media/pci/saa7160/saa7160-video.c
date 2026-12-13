@@ -37,12 +37,13 @@ static const struct v4l2_dv_timings saa7160_default_timings =
 
 /*
  * The EDID of the PEXHDCAP ends at an 80 MHz pixel clock (1080p30). Two
- * DMA channels hold 4 MiB, enough for 1920x1080 YUYV. No interlaced modes.
+ * DMA channels hold 4 MiB, enough for 1920x1080 YUYV. 400 lines for the
+ * 70 Hz VGA modes of DOS PCs. No interlaced modes.
  */
 static const struct v4l2_dv_timings_cap saa7160_timings_cap = {
 	.type = V4L2_DV_BT_656_1120,
 	.reserved = { 0 },
-	V4L2_INIT_BT_TIMINGS(640, 1920, 480, 1080, 25000000, 80000000,
+	V4L2_INIT_BT_TIMINGS(640, 1920, 400, 1080, 25000000, 80000000,
 			     V4L2_DV_BT_STD_CEA861 | V4L2_DV_BT_STD_DMT |
 			     V4L2_DV_BT_STD_CVT | V4L2_DV_BT_STD_GTF,
 			     V4L2_DV_BT_CAP_PROGRESSIVE)
