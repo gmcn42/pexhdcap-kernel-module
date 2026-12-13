@@ -11,6 +11,9 @@
 export CONFIG_VIDEO_MST3367 ?= m
 export CONFIG_VIDEO_SAA7160 ?= m
 
-# Each directory is enabled by the commit that adds its code:
-# obj-y += drivers/media/i2c/
+# Headers that live under include/ upstream, e.g. <media/i2c/mst3367.h>
+subdir-ccflags-y += -I$(src)/include
+
+obj-y += drivers/media/i2c/
+# Each further directory is enabled by the commit that adds its code:
 # obj-y += drivers/media/pci/saa7160/
