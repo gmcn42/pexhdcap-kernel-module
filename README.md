@@ -4,7 +4,7 @@ An attempt at a V4L2 driver for the StarTech PEXHDCAP PCIe capture card
 (also sold as Micomsoft SC-500N1), with the goal of getting it upstream.
 
 **Status: HDMI capture works** (progressive modes up to 1920x1080, YUYV,
-tested with 1280x720p60, v4l2-compliance clean). DVI, VGA, component,
+tested with 1280x720p60 and 1920x1080p30, v4l2-compliance clean). DVI, VGA, component,
 audio and source change events are not done yet.
 
 ## Hardware
