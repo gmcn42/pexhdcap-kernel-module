@@ -45,6 +45,7 @@ struct mst3367 {
 
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *phase;
+	struct v4l2_ctrl *auto_phase;
 };
 
 static inline struct mst3367 *to_mst3367(struct v4l2_subdev *sd)
@@ -1181,6 +1182,184 @@ static const struct {
 	{ U32_MAX, { 0xe8, 0x38, 0x30, 0xa0, 0x00, 0x00 } },
 };
 
+/*
+ * Sharpness meter (observed behaviour, open-usb3hdcap docs/PROTOCOL.md):
+ * 0xe0 = 0x80 starts it, 0x40 latches it, 0xe9[1:0]:0xe8:0xe7:0xe6 is a
+ * total that is highest when the samples land in the middle of the
+ * source's pixels. 0x1e/0x1f are cleared while measuring.
+ */
+static u32 mst3367_meter(struct mst3367 *mst, int phase)
+{
+	int b[4], k;
+
+	mst3367_write(mst, 0x04, (phase & 0x3f) << 2);
+	mst3367_write(mst, 0xe0, 0x80);
+	msleep(50);
+	mst3367_write(mst, 0xe0, 0x40);
+	for (k = 0; k < 4; k++) {
+		b[k] = mst3367_read(mst, 0xe6 + k);
+		if (b[k] < 0)
+			return 0;
+	}
+	return (b[3] & 0x03) << 24 | b[2] << 16 | b[1] << 8 | b[0];
+}
+
+/*
+ * Find the sampling phase. The meter's level does not mark the right
+ * phase on the PEXHDCAP (its peak can sit where samples land on pixel
+ * edges), but its steadiness does: where samples land on the edges they
+ * flip between neighbouring pixels from frame to frame and the reading
+ * jumps. Read it three times at each of 16 phases and take the phase
+ * farthest from where it jumps: the one with the least jitter weighted by
+ * closeness, squared so the worst phases count most. Too few readings to
+ * find a steady run directly, enough to find the unsteady region, whose
+ * opposite is the middle of the pixels.
+ */
+#define MST3367_PHASE_STEPS	16
+#define MST3367_PHASE_READS	3
+
+static int mst3367_auto_phase(struct mst3367 *mst)
+{
+	u32 spread[MST3367_PHASE_STEPS], hi = 0;
+	u64 score, best_score = U64_MAX;
+	int k, j, r, best = 0, phase;
+
+	mst_bank(mst, 0x00);
+	mst3367_write(mst, 0xe0, 0x00);
+	for (k = 0; k < MST3367_PHASE_STEPS; k++) {
+		u32 lo = U32_MAX, v;
+
+		hi = 0;
+		for (r = 0; r < MST3367_PHASE_READS; r++) {
+			v = mst3367_meter(mst, k * 64 / MST3367_PHASE_STEPS);
+			lo = min(lo, v);
+			hi = max(hi, v);
+		}
+		/* spread in 1/10000 of the reading */
+		spread[k] = hi ? div_u64((u64)(hi - lo) * 10000, hi) : 0;
+	}
+	mst3367_write(mst, 0xe0, 0x00);
+
+	dev_dbg(mst->dev, "phase meter spread (1/10000): %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+		spread[0], spread[1], spread[2], spread[3], spread[4],
+		spread[5], spread[6], spread[7], spread[8], spread[9],
+		spread[10], spread[11], spread[12], spread[13], spread[14],
+		spread[15]);
+
+	if (!hi) {
+		dev_dbg(mst->dev, "auto phase: no picture to judge by, phase 0\n");
+		phase = 0;
+		goto out;
+	}
+	for (k = 0; k < MST3367_PHASE_STEPS; k++) {
+		score = 0;
+		for (j = 0; j < MST3367_PHASE_STEPS; j++) {
+			int d = abs(k - j);
+
+			d = min(d, MST3367_PHASE_STEPS - d);
+			score += (u64)spread[j] * spread[j] *
+				 (MST3367_PHASE_STEPS / 2 - d);
+		}
+		if (score < best_score) {
+			best_score = score;
+			best = k;
+		}
+	}
+	phase = best * 64 / MST3367_PHASE_STEPS;
+	dev_dbg(mst->dev, "auto phase: %d\n", phase);
+out:
+	mst3367_write(mst, 0x04, phase << 2);
+	return phase;
+}
+
+/*
+ * Auto position (as the vendor driver's analog mode setup): the chip
+ * finds the first and last samples and lines above a brightness threshold.
+ * Its start is the picture's start, in the units of the window formula
+ * below, when for that axis
+ *  - the area has the size of the mode: the picture fills the frame, or
+ *  - the area is larger but runs to the last sample or line of the frame,
+ *    and starts near where the timings put the picture: a card that is
+ *    not black in the blanking after the picture (an S3 ViRGE at 15 and
+ *    16 bits per pixel).
+ * Otherwise (black at the picture's edge) the start is not known: on an
+ * analog signal black picture and blanking look the same. Sets *hstart
+ * and *vstart for the axes found and returns them as MST3367_AREA_* bits.
+ * Leaves the auto position off.
+ */
+#define MST3367_AREA_H	BIT(0)
+#define MST3367_AREA_V	BIT(1)
+
+static bool mst3367_area_axis(int start, int end, int last, int size,
+			      int expected, int porch, int tolerance)
+{
+	int found = end - start + 1;
+
+	if (abs(found - size) <= tolerance)
+		return true;
+	return found > size && end >= last &&
+	       abs(start - expected) <= porch / 2;
+}
+
+static unsigned int mst3367_measure_area(struct mst3367 *mst,
+					 const struct v4l2_bt_timings *bt,
+					 int *hstart, int *vstart)
+{
+	int k, hs = 0, prev = 0, he, vs, ve, vtotal;
+	unsigned int found = 0;
+
+	mst_bank(mst, 0x00);
+	mst3367_write(mst, 0xe2, 0x80);
+	mst3367_write(mst, 0xe3, 0x00);
+	/* raise the threshold until the start no longer moves */
+	for (k = 1; k < 6; k++) {
+		mst3367_write(mst, 0xe4, k * 50);
+		msleep(50);
+		hs = (mst3367_read(mst, 0xf4) & 0x0f) << 8 |
+		     mst3367_read(mst, 0xf3);
+		if (hs && hs <= prev)
+			break;
+		prev = hs;
+	}
+	if (k == 6)
+		k = 5;
+	mst3367_write(mst, 0xe4, k * 50 - 22);
+	msleep(100);
+	hs = (mst3367_read(mst, 0xf4) & 0x0f) << 8 | mst3367_read(mst, 0xf3);
+	he = (mst3367_read(mst, 0xf6) & 0x0f) << 8 | mst3367_read(mst, 0xf5);
+	vs = (mst3367_read(mst, 0xf8) & 0x0f) << 8 | mst3367_read(mst, 0xf7);
+	ve = (mst3367_read(mst, 0xfa) & 0x0f) << 8 | mst3367_read(mst, 0xf9);
+	vtotal = (mst3367_read(mst, 0x5b) & 0x07) << 8 |
+		 mst3367_read(mst, 0x5c);
+	mst3367_write(mst, 0xe2, 0x00);
+
+	dev_dbg(mst->dev,
+		"VGA area: h %d..%d (%d wide), v %d..%d of %d (%d high), threshold %d; timings: h start %u, v start %u\n",
+		hs, he, he - hs, vs, ve, vtotal, ve - vs + 1, k * 50 - 22,
+		bt->hsync + bt->hbackporch, bt->vsync + bt->vbackporch);
+
+	/*
+	 * The horizontal end is one past the last bright sample (a 640
+	 * wide picture gives end - start = 640). The start is 4 samples
+	 * and 3 lines before where the window formula puts the picture
+	 * (hsync + back porch - 1, vsync + back porch), found with an S3
+	 * ViRGE in five modes.
+	 */
+	if (mst3367_area_axis(hs, he - 1, V4L2_DV_BT_FRAME_WIDTH(bt) - 2,
+			      bt->width, bt->hsync + bt->hbackporch - 5,
+			      bt->hbackporch, 4)) {
+		*hstart = hs + 4;
+		found |= MST3367_AREA_H;
+	}
+	if (vtotal && mst3367_area_axis(vs, ve, vtotal - 1, bt->height,
+					bt->vsync + bt->vbackporch - 3,
+					bt->vbackporch, 2)) {
+		*vstart = vs + 3;
+		found |= MST3367_AREA_V;
+	}
+	return found;
+}
+
 static void vga_write_window(struct mst3367 *mst,
 			     const struct v4l2_bt_timings *bt,
 			     int hstart, int vstart)
@@ -1268,15 +1447,32 @@ static void vga_write_scaler(struct mst3367 *mst,
 	mst3367_write(mst, 0x04, mst->phase->val << 2);
 }
 
-/* Mode change on the analog RGB input */
+/* Mode change on the analog RGB input: window, then measure and tune */
 static void vga_set_mode(struct mst3367 *mst, const struct v4l2_dv_timings *t)
 {
+	static const char * const how[] = {
+		"from the timings", "measured h, timings v",
+		"measured v, timings h", "on the measured picture",
+	};
+	int hs = t->bt.hsync + t->bt.hbackporch - 1;
+	int vs = t->bt.vsync + t->bt.vbackporch;
+	unsigned int found;
+
 	vga_write_scaler(mst, t);
-	dev_info(mst->dev, "VGA %ux%u: phase %d, window from the timings\n",
-		 t->bt.width, t->bt.height, mst->phase->val);
+	msleep(100);
+	/* phase first: which sample first crosses the threshold depends on it */
+	if (mst->auto_phase->val)
+		__v4l2_ctrl_s_ctrl(mst->phase, mst3367_auto_phase(mst));
+	found = mst3367_measure_area(mst, &t->bt, &hs, &vs);
+	if (found)
+		vga_write_window(mst, &t->bt, hs, vs);
+	dev_info(mst->dev, "VGA %ux%u: phase %d%s, window %s\n",
+		 t->bt.width, t->bt.height, mst->phase->val,
+		 mst->auto_phase->val ? " (auto)" : "", how[found]);
 }
 
 #define MST3367_CID_ADC_PHASE	(V4L2_CID_USER_BASE | 0xf010)
+#define MST3367_CID_AUTO_PHASE	(V4L2_CID_USER_BASE | 0xf011)
 
 static int mst3367_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -1284,6 +1480,8 @@ static int mst3367_s_ctrl(struct v4l2_ctrl *ctrl)
 					   ctrl_handler);
 
 	switch (ctrl->id) {
+	case MST3367_CID_AUTO_PHASE:
+		return 0;
 	case MST3367_CID_ADC_PHASE:
 		if (mst->input != MST3367_INPUT_VGA &&
 		    mst->input != MST3367_INPUT_COMPONENT)
@@ -1304,6 +1502,14 @@ static const struct v4l2_ctrl_config mst3367_ctrl_phase = {
 	.name = "ADC Sampling Phase",
 	.type = V4L2_CTRL_TYPE_INTEGER,
 	.min = 0, .max = 63, .step = 1, .def = 0,
+};
+
+static const struct v4l2_ctrl_config mst3367_ctrl_auto_phase = {
+	.ops = &mst3367_ctrl_ops,
+	.id = MST3367_CID_AUTO_PHASE,
+	.name = "ADC Auto Phase",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.min = 0, .max = 1, .step = 1, .def = 1,
 };
 
 static int mst3367_s_routing(struct v4l2_subdev *sd, u32 input, u32 output,
@@ -1552,9 +1758,11 @@ static int mst3367_probe(struct i2c_client *client)
 
 	v4l2_i2c_subdev_init(&mst->sd, client, &mst3367_ops);
 
-	v4l2_ctrl_handler_init(&mst->ctrl_handler, 1);
+	v4l2_ctrl_handler_init(&mst->ctrl_handler, 2);
 	mst->phase = v4l2_ctrl_new_custom(&mst->ctrl_handler,
 					  &mst3367_ctrl_phase, NULL);
+	mst->auto_phase = v4l2_ctrl_new_custom(&mst->ctrl_handler,
+					       &mst3367_ctrl_auto_phase, NULL);
 	if (mst->ctrl_handler.error)
 		return mst->ctrl_handler.error;
 	mst->sd.ctrl_handler = &mst->ctrl_handler;
