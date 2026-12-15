@@ -3,8 +3,11 @@
 An attempt at a V4L2 driver for the StarTech PEXHDCAP PCIe capture card
 (also sold as Micomsoft SC-500N1), with the goal of getting it upstream.
 
-**Status: HDMI capture works** (progressive modes up to 1920x1080, YUYV,
-tested with 1280x720p60 and 1920x1080p30, v4l2-compliance clean). DVI, VGA, component,
+**Status: HDMI and VGA capture work** (progressive modes, YUYV,
+v4l2-compliance clean). HDMI is tested from 640x400@70 to 1920x1080p30. On the
+analog (VGA) input the DMT and IBM VGA modes are detected leniently,
+and the sampling phase and picture position are found automatically.
+Tested from 640x400 to 1024x768@75 with an S3 ViRGE. DVI-D, component,
 audio and source change events are not done yet.
 
 ## Hardware
@@ -28,7 +31,8 @@ through a mini-DIN breakout. The receiver's EDID tops out at 1080p30.
 
 ## Plan
 
-1. VGA (analog RGB) and DVI-D inputs, in `mst3367` and the bridge.
+1. VGA: manual position controls, 640/720 detection for 400-line
+   modes. DVI-D input.
 2. Source change events, audio.
 3. Upstream submission of the `mst3367` changes and the bridge driver.
 
