@@ -80,6 +80,7 @@ void saa7160_vi0_clock(struct saa7160_dev *dev, bool external)
  * GPIO26 (HDMI) and GPIO20 (DVI) drive the hotplug signals, low = on.
  * GPIO5 is set by the Windows driver for the digital inputs.
  */
+#define PEXHDCAP_GPIO_ANALOG_SEL	BIT(3)
 #define PEXHDCAP_GPIO_INPUT_SEL	BIT(5)
 #define PEXHDCAP_GPIO_RESET	BIT(16)
 #define PEXHDCAP_GPIO_ENABLE	BIT(17)
@@ -102,6 +103,20 @@ static void pexhdcap_hotplug(struct saa7160_dev *dev, bool on)
 	u32 mask = PEXHDCAP_GPIO_HPD_DVI | PEXHDCAP_GPIO_HPD_HDMI |
 		   PEXHDCAP_GPIO_INPUT_SEL;
 
+	/*
+	 * The analog input keeps both hotplug signals off and has GPIO3 high
+	 * and GPIO5 low; the digital inputs the other way round. What the
+	 * pair switches is not known; the Windows driver sets it like this.
+	 */
+	if (dev->input != SAA7160_INPUT_HDMI) {
+		saa7160_gpio_set(dev, PEXHDCAP_GPIO_ANALOG_SEL |
+				 PEXHDCAP_GPIO_INPUT_SEL,
+				 PEXHDCAP_GPIO_ANALOG_SEL);
+		on = false;
+	} else {
+		saa7160_gpio_set(dev, PEXHDCAP_GPIO_ANALOG_SEL, 0);
+	}
+
 	saa7160_gpio_set(dev, mask, on ? PEXHDCAP_GPIO_HPD_DVI |
 				   PEXHDCAP_GPIO_INPUT_SEL :
 				   PEXHDCAP_GPIO_HPD_DVI | PEXHDCAP_GPIO_HPD_HDMI);
@@ -111,13 +126,22 @@ static const struct saa7160_board pexhdcap_board = {
 	.name = "StarTech PEXHDCAP",
 	.receiver_reset = pexhdcap_receiver_reset,
 	.hotplug = pexhdcap_hotplug,
-	.gpio_outputs = PEXHDCAP_GPIO_INPUT_SEL | PEXHDCAP_GPIO_RESET |
+	.gpio_outputs = PEXHDCAP_GPIO_ANALOG_SEL | PEXHDCAP_GPIO_INPUT_SEL |
+			PEXHDCAP_GPIO_RESET |
 			PEXHDCAP_GPIO_ENABLE | PEXHDCAP_GPIO_HPD_DVI |
 			PEXHDCAP_GPIO_HPD_HDMI,
 };
 
+/*
+ * On the analog input VI0 skips the first 4 samples of the receiver's
+ * output window, and the window formula puts the picture 3 lines after
+ * VI0's first line: let the receiver open its window that much earlier.
+ * Measured with an S3 ViRGE in five modes.
+ */
 static struct mst3367_platform_data pexhdcap_mst3367 = {
 	.hdmi_port_b = true,
+	.analog_preroll_pixels = 4,
+	.analog_preroll_lines = 3,
 };
 
 static int saa7160_hw_init(struct saa7160_dev *dev)

@@ -32,22 +32,58 @@
 /* packed YUYV out */
 #define VI_PSU_FORMAT_YUYV		0x000020a0
 
-static const struct v4l2_dv_timings saa7160_default_timings =
-	V4L2_DV_BT_CEA_1280X720P60;
+/* the receiver's inputs, in V4L2 input order */
+static const struct {
+	const char *name;
+	u32 route;
+	struct v4l2_dv_timings timings;
+} saa7160_inputs[] = {
+	[SAA7160_INPUT_HDMI] = {
+		"HDMI", MST3367_INPUT_HDMI, V4L2_DV_BT_CEA_1280X720P60
+	},
+	[SAA7160_INPUT_VGA] = {
+		"VGA (DVI-I analog)", MST3367_INPUT_VGA,
+		V4L2_DV_BT_DMT_640X480P60
+	},
+};
 
 /*
- * The EDID of the PEXHDCAP ends at an 80 MHz pixel clock (1080p30). Two
- * DMA channels hold 4 MiB, enough for 1920x1080 YUYV. 400 lines for the
- * 70 Hz VGA modes of DOS PCs. No interlaced modes.
+ * What the bridge itself can take: progressive, up to 1920 wide and 350
+ * to 1200 lines, and a frame that fits the two DMA channels (4 MiB). The
+ * receiver limits each input further (pixel clock, mode list).
  */
 static const struct v4l2_dv_timings_cap saa7160_timings_cap = {
 	.type = V4L2_DV_BT_656_1120,
 	.reserved = { 0 },
-	V4L2_INIT_BT_TIMINGS(640, 1920, 400, 1080, 25000000, 80000000,
+	V4L2_INIT_BT_TIMINGS(640, 1920, 350, 1200, 25000000, 165000000,
 			     V4L2_DV_BT_STD_CEA861 | V4L2_DV_BT_STD_DMT |
 			     V4L2_DV_BT_STD_CVT | V4L2_DV_BT_STD_GTF,
 			     V4L2_DV_BT_CAP_PROGRESSIVE)
 };
+
+static bool saa7160_fits(const struct v4l2_dv_timings *t, void *handle)
+{
+	return t->bt.width * 2 * t->bt.height <=
+	       SAA7160_MAX_CHANNELS * SAA7160_CH_SIZE;
+}
+
+static bool saa7160_valid_timings(const struct v4l2_dv_timings *t)
+{
+	return v4l2_valid_dv_timings(t, &saa7160_timings_cap, saa7160_fits,
+				     NULL);
+}
+
+static u32 saa7160_route(struct saa7160_dev *dev)
+{
+	return saa7160_inputs[dev->input].route;
+}
+
+static int saa7160_receiver_timings(struct saa7160_dev *dev,
+				    struct v4l2_dv_timings *timings)
+{
+	return v4l2_subdev_call(dev->receiver, pad, s_dv_timings,
+				saa7160_route(dev), timings);
+}
 
 static struct saa7160_buffer *to_saa7160_buffer(struct vb2_buffer *vb)
 {
@@ -465,23 +501,53 @@ static int saa7160_s_fmt(struct file *file, void *priv,
 static int saa7160_enum_input(struct file *file, void *priv,
 			      struct v4l2_input *i)
 {
-	if (i->index)
+	if (i->index >= ARRAY_SIZE(saa7160_inputs))
 		return -EINVAL;
 	i->type = V4L2_INPUT_TYPE_CAMERA;
 	i->capabilities = V4L2_IN_CAP_DV_TIMINGS;
-	strscpy(i->name, "HDMI", sizeof(i->name));
+	strscpy(i->name, saa7160_inputs[i->index].name, sizeof(i->name));
 	return 0;
 }
 
 static int saa7160_g_input(struct file *file, void *priv, unsigned int *i)
 {
-	*i = 0;
+	struct saa7160_dev *dev = video_drvdata(file);
+
+	*i = dev->input;
+	return 0;
+}
+
+/* Route the receiver to an input and give it that input's default mode. */
+static int saa7160_select_input(struct saa7160_dev *dev, unsigned int i)
+{
+	int ret;
+
+	dev->input = i;
+	ret = v4l2_subdev_call(dev->receiver, video, s_routing,
+			       saa7160_route(dev), 0, 0);
+	if (ret)
+		return ret;
+
+	dev->timings = saa7160_inputs[i].timings;
+	ret = saa7160_receiver_timings(dev, &dev->timings);
+	if (ret)
+		dev_warn(&dev->pdev->dev,
+			 "receiver rejects the default timings: %d\n", ret);
+	saa7160_update_format(dev);
 	return 0;
 }
 
 static int saa7160_s_input(struct file *file, void *priv, unsigned int i)
 {
-	return i ? -EINVAL : 0;
+	struct saa7160_dev *dev = video_drvdata(file);
+
+	if (i >= ARRAY_SIZE(saa7160_inputs))
+		return -EINVAL;
+	if (i == dev->input)
+		return 0;
+	if (vb2_is_busy(&dev->queue))
+		return -EBUSY;
+	return saa7160_select_input(dev, i);
 }
 
 static int saa7160_s_dv_timings(struct file *file, void *priv,
@@ -490,15 +556,21 @@ static int saa7160_s_dv_timings(struct file *file, void *priv,
 	struct saa7160_dev *dev = video_drvdata(file);
 	int ret;
 
-	if (!v4l2_valid_dv_timings(timings, &saa7160_timings_cap, NULL, NULL))
+	if (!saa7160_valid_timings(timings))
 		return -EINVAL;
-	if (v4l2_match_dv_timings(timings, &dev->timings, 0, false))
+	/*
+	 * On the analog input the same timings are set up again: the
+	 * receiver then measures where the picture is, which can change
+	 * without the timings changing (a PC switching from one 640x480
+	 * mode to another).
+	 */
+	if (v4l2_match_dv_timings(timings, &dev->timings, 0, false) &&
+	    (dev->input != SAA7160_INPUT_VGA || vb2_is_busy(&dev->queue)))
 		return 0;
 	if (vb2_is_busy(&dev->queue))
 		return -EBUSY;
 
-	ret = v4l2_subdev_call(dev->receiver, pad, s_dv_timings,
-			       MST3367_PAD_HDMI, timings);
+	ret = saa7160_receiver_timings(dev, timings);
 	if (ret)
 		return ret;
 	dev->timings = *timings;
@@ -522,29 +594,58 @@ static int saa7160_query_dv_timings(struct file *file, void *priv,
 	int ret;
 
 	ret = v4l2_subdev_call(dev->receiver, pad, query_dv_timings,
-			       MST3367_PAD_HDMI, timings);
+			       saa7160_route(dev), timings);
 	if (ret)
 		return ret;
-	if (!v4l2_valid_dv_timings(timings, &saa7160_timings_cap, NULL, NULL))
+	if (!saa7160_valid_timings(timings))
 		return -ERANGE;
 	return 0;
 }
 
+/* The receiver's modes for the current input that the bridge can take */
 static int saa7160_enum_dv_timings(struct file *file, void *priv,
 				   struct v4l2_enum_dv_timings *timings)
 {
+	struct saa7160_dev *dev = video_drvdata(file);
+	struct v4l2_enum_dv_timings e = { .pad = saa7160_route(dev) };
+	u32 n = 0;
+
 	if (timings->pad)
 		return -EINVAL;
-	return v4l2_enum_dv_timings_cap(timings, &saa7160_timings_cap,
-					NULL, NULL);
+	for (e.index = 0; ; e.index++) {
+		if (v4l2_subdev_call(dev->receiver, pad, enum_dv_timings, &e))
+			return -EINVAL;
+		if (!saa7160_valid_timings(&e.timings))
+			continue;
+		if (n++ == timings->index)
+			break;
+	}
+	timings->timings = e.timings;
+	return 0;
 }
 
 static int saa7160_dv_timings_cap(struct file *file, void *priv,
 				  struct v4l2_dv_timings_cap *cap)
 {
+	struct saa7160_dev *dev = video_drvdata(file);
+	const struct v4l2_bt_timings_cap *b = &saa7160_timings_cap.bt;
+	struct v4l2_dv_timings_cap rc = { .pad = saa7160_route(dev) };
+
 	if (cap->pad)
 		return -EINVAL;
-	*cap = saa7160_timings_cap;
+	if (v4l2_subdev_call(dev->receiver, pad, dv_timings_cap, &rc)) {
+		*cap = saa7160_timings_cap;
+		return 0;
+	}
+	*cap = rc;
+	cap->pad = 0;
+	cap->bt.min_width = max(rc.bt.min_width, b->min_width);
+	cap->bt.max_width = min(rc.bt.max_width, b->max_width);
+	cap->bt.min_height = max(rc.bt.min_height, b->min_height);
+	cap->bt.max_height = min(rc.bt.max_height, b->max_height);
+	cap->bt.min_pixelclock = max(rc.bt.min_pixelclock, b->min_pixelclock);
+	cap->bt.max_pixelclock = min(rc.bt.max_pixelclock, b->max_pixelclock);
+	cap->bt.capabilities &= b->capabilities;
 	return 0;
 }
 
@@ -564,7 +665,28 @@ static int saa7160_g_parm(struct file *file, void *priv,
 static int saa7160_log_status(struct file *file, void *priv)
 {
 	struct saa7160_dev *dev = video_drvdata(file);
+	struct device *d = &dev->pdev->dev;
 
+	dev_info(d, "input %u (%s), %ux%u, %s, sequence %u\n", dev->input,
+		 saa7160_inputs[dev->input].name, dev->fmt.width,
+		 dev->fmt.height, dev->channels ? "streaming" : "idle",
+		 dev->sequence);
+	dev_info(d, "GPIO RD %08x WR %08x OEN %08x, MSI status %08x enable %08x\n",
+		 saa7160_rd(dev, SAA7160_GPIO + GPIO_RD), dev->gpio_wr,
+		 saa7160_rd(dev, SAA7160_GPIO + GPIO_OEN),
+		 saa7160_rd(dev, SAA7160_MSI + MSI_INT_STATUS_L),
+		 saa7160_rd(dev, SAA7160_MSI + MSI_INT_ENA_L));
+	dev_info(d, "BAM mode %08x, DCS status %08x, VI0 clock PSR %u\n",
+		 saa7160_rd(dev, SAA7160_BAM + BAM_DMA_BUF_MODE(0)),
+		 saa7160_rd(dev, SAA7160_DCS + DCSC_STAT),
+		 saa7160_rd(dev, SAA7160_CGU + CGU_PSR(CGU_PCR_VI0)));
+	/* VI0 only with a clock, it hangs the bus otherwise */
+	if (!saa7160_clock_wait(dev, CGU_PCR_VI0))
+		dev_info(d, "VI0 mode %08x status %08x (line count %u)\n",
+			 saa7160_rd(dev, SAA7160_VI0 + VI_MODE),
+			 saa7160_rd(dev, SAA7160_VI0 + VI_INT_STATUS),
+			 (saa7160_rd(dev, SAA7160_VI0 + VI_INT_STATUS) >> 16) &
+			 0x7ff);
 	v4l2_device_call_all(&dev->v4l2_dev, 0, core, log_status);
 	return 0;
 }
@@ -638,10 +760,11 @@ int saa7160_video_register(struct saa7160_dev *dev)
 		goto err_pt;
 	}
 
-	dev->timings = saa7160_default_timings;
-	/* sets the receiver's colour conversion for these timings */
+	/* the receiver is routed to HDMI by probe: give it the default mode */
+	dev->input = SAA7160_INPUT_HDMI;
+	dev->timings = saa7160_inputs[dev->input].timings;
 	ret = v4l2_subdev_call(dev->receiver, pad, s_dv_timings,
-			       MST3367_PAD_HDMI, &dev->timings);
+			       saa7160_route(dev), &dev->timings);
 	if (ret)
 		dev_warn(d, "receiver rejects the default timings: %d\n", ret);
 	saa7160_update_format(dev);

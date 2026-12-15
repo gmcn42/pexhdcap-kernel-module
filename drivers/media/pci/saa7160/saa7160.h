@@ -172,10 +172,15 @@
 #define VI_PSU_BASE4		0x354
 #define VI_PSU_BASE5		0x358
 #define VI_PSU_BASE6		0x35c
+#define VI_INT_STATUS		0xfe0
 #define VI_INT_ENABLE		0xfe4
 #define VI_INT_CLR_STATUS	0xfe8
 #define VI_POWER_DOWN		0xff4
 #define VI_MODULE_ID_SAA716X	0x011a5100
+
+/* inputs, index into saa7160_inputs[] */
+#define SAA7160_INPUT_HDMI	0
+#define SAA7160_INPUT_VGA	1
 
 /* DMA: one page table (512 x u64) maps 2 MiB, 8 buffer slots per channel */
 #define SAA7160_PT_ENTRIES	512
@@ -219,6 +224,7 @@ struct saa7160_dev {
 	struct v4l2_device v4l2_dev;
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_subdev *receiver;
+	unsigned int input;		/* index into saa7160_inputs */
 
 	/* protects the GPIO_WR shadow */
 	spinlock_t gpio_lock;
